@@ -1,0 +1,406 @@
+namespace blood_lang_test
+
+@derive(Copy, Eq)
+enum Msg { ToggleSel, RemoveSel, RmiSel, Refresh }
+
+struct Container {
+    name: str,
+    image: str,
+    status: str,
+    running: bool,
+}
+
+struct Image {
+    repo: str,
+    tag: str,
+    size: str,
+    created: str,
+}
+
+struct State {
+    tab: u64,
+    containers: Vec<Container>,
+    images: Vec<Image>,
+    facts: Vec<str>,
+    tbl: tui.kit.TableState,
+    itbl: tui.kit.TableState,
+    note: str,
+    rows_seen: u16,
+}
+
+fn view_rows(rows: u16) -> u64 {
+    let r = rows.to_u64()
+    if r > 8 { r - 8 } else { 1 }
+}
+
+fn docker(args: Vec<str>) -> std.Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    for i: u64 in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return .Err { error: "docker: cannot run" },
+        std.sys.Nonzero { .. } => return .Err { error: "docker: command failed" },
+    }
+    .Ok { value: out.stdout }
+}
+
+fn refresh_all(mut s: State) needs { std.sys.Process } {
+    s.note = ""
+    s.containers.clear()
+    let wc = Vec.new<str>()
+    wc.push("ps")
+    wc.push("-a")
+    wc.push("--format")
+    wc.push("{{.Names}}|{{.Image}}|{{.Status}}")
+    if docker(wc).ok() is .Some(text) {
+        let lines = text.lines()
+        for i: u64 in 0..lines.len() {
+            let f = lines[i].split("|")
+            if f.len() >= 3 {
+                s.containers.push(Container {
+                    name: f[0].clone(),
+                    image: f[1].clone(),
+                    status: f[2].clone(),
+                    running: f[2].starts_with("Up"),
+                })
+            }
+        }
+    } else {
+        s.note = "docker ps failed (is docker running?)"
+    }
+
+    s.images.clear()
+    let wi = Vec.new<str>()
+    wi.push("images")
+    wi.push("--format")
+    wi.push("{{.Repository}}|{{.Tag}}|{{.Size}}|{{.CreatedSince}}")
+    if docker(wi).ok() is .Some(text) {
+        let lines = text.lines()
+        for i: u64 in 0..lines.len() {
+            let f = lines[i].split("|")
+            if f.len() >= 4 {
+                s.images.push(Image {
+                    repo: f[0].clone(),
+                    tag: f[1].clone(),
+                    size: f[2].clone(),
+                    created: f[3].clone(),
+                })
+            }
+        }
+    }
+
+    s.facts.clear()
+    let wf = Vec.new<str>()
+    wf.push("info")
+    wf.push("--format")
+    wf.push("{{.Name}}|{{.ServerVersion}}|{{.OperatingSystem}}|{{.Architecture}}|{{.NCPU}}|{{.MemTotal}}|{{.Driver}}|{{.DockerRootDir}}|{{.Containers}}|{{.ContainersRunning}}|{{.ContainersPaused}}|{{.ContainersStopped}}|{{.Images}}")
+    if docker(wf).ok() is .Some(text) {
+        let lines = text.lines()
+        if lines.len() > 0 {
+            let f = lines[0].split("|")
+            if f.len() >= 13 {
+                let gib = (std.num.parse_u64(f[5]) ?? 0) / 1073741824u64
+                s.facts.push("Host: ${f[0]}")
+                s.facts.push("Server: ${f[1]}")
+                s.facts.push("Platform: ${f[2]}/${f[3]}")
+                s.facts.push("CPUs: ${f[4]}")
+                s.facts.push("Memory: ${gib} GiB")
+                s.facts.push("Storage: ${f[6]}")
+                s.facts.push("Root: ${f[7]}")
+                s.facts.push("Containers: ${f[8]} total · ${f[9]} running · ${f[10]} paused · ${f[11]} stopped")
+                s.facts.push("Images: ${f[12]}")
+            }
+        }
+    }
+
+    let vr = view_rows(s.rows_seen)
+    tui.kit.TableState.clamp(mut s.tbl, s.containers.len(), vr)
+    tui.kit.TableState.clamp(mut s.itbl, s.images.len(), vr)
+}
+
+fn toggle(mut s: State) needs { std.sys.Process } {
+    let idx = s.tbl.selected
+    if idx >= s.containers.len() { return }
+    let name = s.containers[idx].name.clone()
+    let running = s.containers[idx].running
+    let verb = if running { "stop" } else { "start" }
+    let w = Vec.new<str>()
+    w.push(verb.clone())
+    w.push(name.clone())
+    let r = docker(w)
+    refresh_all(mut s)
+    s.note = if r.is_ok() { "${verb} ${name}" } else { "${verb} ${name}: failed" }
+}
+
+fn remove_container(mut s: State) needs { std.sys.Process } {
+    let idx = s.tbl.selected
+    if idx >= s.containers.len() { return }
+    let name = s.containers[idx].name.clone()
+    let w = Vec.new<str>()
+    w.push("rm")
+    w.push(name.clone())
+    let r = docker(w)
+    refresh_all(mut s)
+    s.note = if r.is_ok() { "removed ${name}" } else { "rm ${name}: failed (running?)" }
+}
+
+fn remove_image(mut s: State) needs { std.sys.Process } {
+    let idx = s.itbl.selected
+    if idx >= s.images.len() { return }
+    let repo = s.images[idx].repo.clone()
+    let tag = s.images[idx].tag.clone()
+    let target = "${repo}:${tag}"
+    let w = Vec.new<str>()
+    w.push("rmi")
+    w.push(target.clone())
+    let r = docker(w)
+    refresh_all(mut s)
+    s.note = if r.is_ok() { "removed ${target}" } else { "rmi ${target}: failed" }
+}
+
+fn container_cols() -> Vec<tui.kit.TableCol> {
+    let cols = Vec.new<tui.kit.TableCol>()
+    cols.push(tui.kit.TableCol { title: "NAME", width: .Fill, sortable: false })
+    cols.push(tui.kit.TableCol { title: "IMAGE", width: .fixed(24), sortable: false })
+    cols.push(tui.kit.TableCol { title: "STATUS", width: .Fill, sortable: false })
+    cols
+}
+
+fn image_cols() -> Vec<tui.kit.TableCol> {
+    let cols = Vec.new<tui.kit.TableCol>()
+    cols.push(tui.kit.TableCol { title: "REPOSITORY", width: .Fill, sortable: false })
+    cols.push(tui.kit.TableCol { title: "SIZE", width: .fixed(10), sortable: false })
+    cols.push(tui.kit.TableCol { title: "CREATED", width: .Fill, sortable: false })
+    cols
+}
+
+fn action_row(mut v: tui.View<Msg>, keys: Vec<(str, Msg)>) {
+    v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1, padding: .x(1) }) { mut v =>
+        for i: u64 in 0..keys.len() {
+            v.button("b${i}", keys[i].0, keys[i].1)
+        }
+    }
+}
+
+fn containers_panel(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let cols = container_cols()
+    let vr = view_rows(s.rows_seen)
+    tui.kit.panel(mut v, "cpanel", "Containers", tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        tui.kit.table_header(mut v, "chead", cols, s.tbl, 2)
+        let (first, end) = tui.kit.TableState.visible_bounds(s.tbl, s.containers.len(), vr)
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if s.containers.len() == 0 {
+                v.text("no containers — docker ps is empty", tui.TextOptions { dim: true })
+            }
+            for i in first..end {
+                let c = s.containers[i]
+                tui.kit.table_row(mut v, i, i == s.tbl.selected, 2) { mut v =>
+                    v.text(c.name, width: cols[0].width, height: .fixed(1), foreground: th.text.foreground, attributes: th.text.attributes, align: cols[0].align)
+                    v.text(c.image, width: cols[1].width, height: .fixed(1), foreground: th.quiet.foreground, attributes: th.quiet.attributes, align: cols[1].align)
+                    v.text(c.status, width: cols[2].width, height: .fixed(1), foreground: th.quiet.foreground, attributes: th.quiet.attributes, align: cols[2].align)
+                }
+            }
+        }
+        let keys = Vec.new<(str, Msg)>()
+        keys.push(("Start/Stop", .ToggleSel))
+        keys.push(("Remove", .RemoveSel))
+        keys.push(("Refresh", .Refresh))
+        action_row(mut v, keys)
+    }
+}
+
+fn images_panel(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let cols = image_cols()
+    let vr = view_rows(s.rows_seen)
+    tui.kit.panel(mut v, "ipanel", "Images", tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        tui.kit.table_header(mut v, "ihead", cols, s.itbl, 2)
+        let (first, end) = tui.kit.TableState.visible_bounds(s.itbl, s.images.len(), vr)
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if s.images.len() == 0 {
+                v.text("no images", tui.TextOptions { dim: true })
+            }
+            for i in first..end {
+                let im = s.images[i]
+                let repo_tag = "${im.repo}:${im.tag}"
+                tui.kit.table_row(mut v, i, i == s.itbl.selected, 2) { mut v =>
+                    v.text(repo_tag, width: cols[0].width, height: .fixed(1), foreground: th.text.foreground, attributes: th.text.attributes, align: cols[0].align)
+                    v.text(im.size, width: cols[1].width, height: .fixed(1), foreground: th.quiet.foreground, attributes: th.quiet.attributes, align: cols[1].align)
+                    v.text(im.created, width: cols[2].width, height: .fixed(1), foreground: th.quiet.foreground, attributes: th.quiet.attributes, align: cols[2].align)
+                }
+            }
+        }
+        let keys = Vec.new<(str, Msg)>()
+        keys.push(("Remove", .RmiSel))
+        keys.push(("Refresh", .Refresh))
+        action_row(mut v, keys)
+    }
+}
+
+fn system_panel(s: State, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    tui.kit.panel(mut v, "spanel", "System", tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        if s.facts.len() == 0 {
+            v.text("no system info", tui.TextOptions { dim: true })
+        }
+        for i: u64 in 0..s.facts.len() {
+            v.text(s.facts[i], tui.TextOptions { foreground: th.text.foreground, attributes: th.text.attributes })
+        }
+        let keys = Vec.new<(str, Msg)>()
+        keys.push(("Refresh", .Refresh))
+        action_row(mut v, keys)
+    }
+}
+
+fn hints_for(tab: u64) -> Vec<tui.kit.KeyHint> {
+    let hints = Vec.new<tui.kit.KeyHint>()
+    if tab == 0 {
+        hints.push(tui.kit.KeyHint { key: "j/k", label: "move" })
+        hints.push(tui.kit.KeyHint { key: "s", label: "start/stop" })
+        hints.push(tui.kit.KeyHint { key: "x", label: "remove" })
+        hints.push(tui.kit.KeyHint { key: "Enter", label: "buttons" })
+    } else if tab == 1 {
+        hints.push(tui.kit.KeyHint { key: "j/k", label: "move" })
+        hints.push(tui.kit.KeyHint { key: "x", label: "remove image" })
+        hints.push(tui.kit.KeyHint { key: "Enter", label: "buttons" })
+    }
+    hints.push(tui.kit.KeyHint { key: "1/2/3", label: "tabs" })
+    hints.push(tui.kit.KeyHint { key: "Tab", label: "switch" })
+    hints.push(tui.kit.KeyHint { key: "r", label: "refresh" })
+    hints.push(tui.kit.KeyHint { key: "q", label: "quit" })
+    hints
+}
+
+fn header_right(s: State) -> str {
+    let run = 0u64
+    for i: u64 in 0..s.containers.len() {
+        if s.containers[i].running { run += 1 }
+    }
+    "${run} running · ${s.containers.len()} containers · ${s.images.len()} images"
+}
+
+fn draw(mut s: State, mut v: tui.View<Msg>) {
+    s.rows_seen = v.rows
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2, padding: .x(1) }) { mut v =>
+            v.text("docker", tui.TextOptions { bold: true, foreground: th.accent.foreground })
+            v.spacer(.Fill, .fixed(1))
+            v.text(header_right(s), tui.TextOptions { dim: true })
+        }
+        let tabs = Vec.new<tui.kit.TabItem>()
+        tabs.push(tui.kit.TabItem { label: "Containers" })
+        tabs.push(tui.kit.TabItem { label: "Images" })
+        tabs.push(tui.kit.TabItem { label: "System" })
+        tui.kit.tabs(mut v, "tabs", tabs, s.tab)
+        if s.tab == 0 {
+            containers_panel(s, mut v)
+        } else if s.tab == 1 {
+            images_panel(s, mut v)
+        } else {
+            system_panel(s, mut v)
+        }
+        let right = "${s.containers.len()} containers · ${s.images.len()} images"
+        tui.kit.status_bar(mut v, "status", s.note, right)
+        tui.kit.key_hints(mut v, "hints", hints_for(s.tab))
+    }
+}
+
+fn on_event(mut s: State, ev: terminal.Event) -> tui.Action needs { std.sys.Process } {
+    if tui.matches_chord(tui.chord('q', 0), ev) {
+        .Quit
+    } else if tui.matches_chord(tui.chord('r', 0), ev) {
+        refresh_all(mut s)
+        .Redraw
+    } else if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        s.tab = (s.tab + 1) % 3
+        .Redraw
+    } else if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        s.tab = if s.tab == 0 { 2 } else { s.tab - 1 }
+        .Redraw
+    } else if tui.matches_chord(tui.chord('1', 0), ev) {
+        s.tab = 0
+        .Redraw
+    } else if tui.matches_chord(tui.chord('2', 0), ev) {
+        s.tab = 1
+        .Redraw
+    } else if tui.matches_chord(tui.chord('3', 0), ev) {
+        s.tab = 2
+        .Redraw
+    } else {
+        let vr = view_rows(s.rows_seen)
+        let moved = if s.tab == 0 {
+            tui.kit.TableState.handle_key(mut s.tbl, ev, s.containers.len(), vr)
+        } else if s.tab == 1 {
+            tui.kit.TableState.handle_key(mut s.itbl, ev, s.images.len(), vr)
+        } else {
+            false
+        }
+        if moved {
+            .Redraw
+        } else if s.tab == 0 && tui.matches_chord(tui.chord('s', 0), ev) {
+            toggle(mut s)
+            .Redraw
+        } else if s.tab == 0 && tui.matches_chord(tui.chord('x', 0), ev) {
+            remove_container(mut s)
+            .Redraw
+        } else if s.tab == 1 && tui.matches_chord(tui.chord('x', 0), ev) {
+            remove_image(mut s)
+            .Redraw
+        } else {
+            .None
+        }
+    }
+}
+
+fn update(mut s: State, msg: Msg) -> tui.Action needs { std.sys.Process } {
+    match msg {
+        .ToggleSel => {
+            if s.tab == 0 { toggle(mut s) }
+            .Redraw
+        }
+        .RemoveSel => {
+            if s.tab == 0 { remove_container(mut s) }
+            .Redraw
+        }
+        .RmiSel => {
+            if s.tab == 1 { remove_image(mut s) }
+            .Redraw
+        }
+        .Refresh => {
+            refresh_all(mut s)
+            .Redraw
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let state = State {
+            tab: 0,
+            containers: Vec.new(),
+            images: Vec.new(),
+            facts: Vec.new(),
+            tbl: tui.kit.TableState.new(),
+            itbl: tui.kit.TableState.new(),
+            note: "loading...",
+            rows_seen: 24,
+        }
+        refresh_all(mut state)
+        let config = tui.RunConfig { title: "docker" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move msg => update(mut s, msg) },
+            { mut s, ev, _rx => on_event(mut s, ev) },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}

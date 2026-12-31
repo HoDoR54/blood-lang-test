@@ -1,0 +1,12 @@
+Package {
+    name: "blood_lang_test"
+    version: "0.1.0"
+    entry: "blood_lang_test.main"
+    ffi: Ffi {}
+    caps: [.Fs, .Clock, .Process, .Net, .Env, .Stdio, .Tty, .Random, .Scheduler]
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}
